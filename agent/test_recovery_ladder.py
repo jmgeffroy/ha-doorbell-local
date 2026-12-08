@@ -74,7 +74,7 @@ def make_link(spoke_at: float = 1000.0):
     link._lock = threading.Lock()
     link._ser = None
     link._last_line_at = spoke_at
-    link._opened_at = 1000.0
+    link._listening_since = 1000.0
     link._quiet_until = 0.0
     link._last_attempt = 0.0
     link._usb_resets = 0
@@ -170,6 +170,25 @@ try:
 except Escalated:
     pass
 check("port impossible a ouvrir -> l'echelle est sollicitee", 1, probe._recovered)
+
+# --- 7. Un port JAMAIS ouvert escalade aussi, mais pas instantanement --------
+# Le trou de la premiere version : `_open()` non borne bouclait en interne au
+# demarrage, la boucle de lecture n'etait jamais atteinte, et l'echelle ne
+# protegeait qu'un port deja ouvert une fois. Or l'adaptateur est le plus
+# souvent fige justement au demarrage de l'agent (erreur Windows 31).
+USB_RESETS.clear()
+never = make_link(spoke_at=0.0)          # aucune ligne n'est jamais arrivee
+never._listening_since = 1000.0
+CLOCK["now"] = 1001
+never._recover_if_mute()
+check("jamais ouvert, 1 s -> rien (pas d'acharnement au demarrage)",
+      0, never._reopens)
+CLOCK["now"] = 1121
+never._recover_if_mute()
+check("jamais ouvert, 121 s -> une reouverture", 1, never._reopens)
+CLOCK["now"] = 1185
+never._recover_if_mute()
+check("jamais ouvert, 185 s -> reset USB", 1, len(USB_RESETS))
 
 print()
 if failures:

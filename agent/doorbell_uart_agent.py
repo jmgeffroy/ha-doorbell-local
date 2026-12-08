@@ -282,10 +282,12 @@ class Link:
         # d'administration de la doorbell.
         self._last_card: dict | None = None
         # --- etat de l'echelle de reprise ---
-        # Instant d'ouverture du port : reference de silence tant qu'aucune
-        # ligne n'est arrivee. Sans elle, une doorbell qui n'a jamais parle
-        # declencherait l'echelle des la premiere seconde.
-        self._opened_at = 0.0
+        # Instant ou l'on commence a ecouter : reference de silence tant
+        # qu'aucune ligne n'est arrivee. Pose ICI, et non a la premiere
+        # ouverture reussie — un port qui ne s'ouvre JAMAIS doit lui aussi
+        # avoir une origine, sinon l'echelle ne sait pas le mesurer et, faute
+        # de reference, se declencherait des la premiere seconde.
+        self._listening_since = time.time()
         # Sursis : la doorbell redemarre, son silence est normal (REBOOT_GRACE).
         self._quiet_until = 0.0
         self._last_attempt = 0.0
@@ -304,11 +306,6 @@ class Link:
         while True:
             try:
                 s = serial.Serial(self.port, BAUD, timeout=1)
-                # UNE SEULE FOIS : c'est l'origine du compteur de silence tant
-                # qu'aucune ligne n'est arrivee. La remettre a jour a chaque
-                # reouverture ferait retomber `mute` a zero, et l'echelle
-                # tournerait indefiniment sur son premier barreau.
-                self._opened_at = self._opened_at or time.time()
                 print(f"[{self.name}] port {self.port} @ {BAUD} ouvert")
                 return s
             except Exception as err:  # noqa: BLE001
@@ -320,7 +317,13 @@ class Link:
                 time.sleep(3)
 
     def _reader(self) -> None:
-        self._ser = self._open()
+        # BORNEE, meme au demarrage : avec `_open()` non borne, un port
+        # injoignable des le lancement faisait boucler l'ouverture a l'infini
+        # DANS `_open`, la boucle ci-dessous n'etait jamais atteinte, et
+        # l'echelle de reprise ne protegeait qu'un port deja ouvert une fois.
+        # Or c'est au demarrage que l'adaptateur est le plus souvent fige :
+        # l'agent redemarre, le peripherique est encore en erreur 31.
+        self._ser = self._open(tries=1)
         buf = b""
         while True:
             if self._ser is None:
@@ -363,15 +366,15 @@ class Link:
     def _mute_for(self) -> float:
         """Depuis combien de temps la console se tait, pour l'echelle seule.
 
-        Reference : la derniere ligne recue, ou a defaut le premier instant
-        d'ouverture du port. On mesure le silence de LA CONSOLE, pas celui du
-        port — une reouverture ne remet donc rien a zero, et c'est ce qui
-        permet a l'echelle de passer au barreau suivant.
+        Reference : la derniere ligne recue, ou a defaut l'instant ou l'agent
+        a commence a ecouter. On mesure le silence de LA CONSOLE, pas celui du
+        port — ni une reouverture ni un echec d'ouverture ne remettent donc
+        rien a zero, et c'est ce qui permet a l'echelle de monter.
 
         `health()` garde sa semantique propre : `silence_s` vaut None tant que
         rien n'est jamais arrive, et HA en fait NEVER_SPOKE.
         """
-        return time.time() - (self._last_line_at or self._opened_at)
+        return time.time() - (self._last_line_at or self._listening_since)
 
     def _recover_if_mute(self) -> None:
         """Rouvre le port, puis reinitialise l'USB, quand la console se tait."""

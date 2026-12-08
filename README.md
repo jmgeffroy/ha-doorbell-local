@@ -423,10 +423,19 @@ silent:
 | 180 s | reset the USB device (`pnputil /restart-device`) — the replug itself |
 | 3 resets | give up, and let the 10-minute HA alert be the answer |
 
-Three points decide whether this helps or hurts:
+Four points decide whether this helps or hurts:
 
-**The clock measures the console, not the port.** Reopening must not reset it,
-or the ladder loops on its first rung and never escalates.
+**The clock measures the console, not the port**, and it starts when the agent
+begins listening — not at the first successful open. Neither reopening nor
+failing to open resets it, which is what lets the ladder climb.
+
+**Every open is bounded, the first one included.** An unbounded first open
+retried forever *inside* `_open`, so the read loop was never reached and the
+ladder only ever protected a port that had opened at least once. That is the
+wrong way round: the adapter is most often wedged precisely when the agent
+starts, the device still in Windows error 31 (`ERROR_GEN_FAILURE`, *a device
+attached to the system is not functioning*) — which is a driver-level freeze,
+not a port held by another process.
 
 **A `reboot` buys three minutes of grace.** Applying a roster ends in `reboot`,
 so the doorbell legitimately goes quiet for about a minute. Without the grace
