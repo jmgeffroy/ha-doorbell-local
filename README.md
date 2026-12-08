@@ -400,3 +400,44 @@ broadcast across subnets: set a static address, *Transfer Protocol* →
 *Modbus TCP*, gateway type *non-storage*. Then reserve that address on the
 router — static or not, nothing stops the DHCP server handing it to someone
 else.
+
+## When the console goes mute
+
+A doorbell console talks continuously (~65 KB / 100 s), so **silence is never a
+normal state** — it is a fault. `GET /health` has always reported it as
+`silence_s`, and the HA watchdog alerts on it after 10 minutes.
+
+That was a detector with no actuator. The adapter froze four times in 2026, and
+each time the fix was a human walking to the device to unplug it: the doorbell
+announced *"The door is open"*, nobody heard it, no webhook fired, no relay
+pulsed. Worse, the freeze is not the failure `_reader` already caught — `read()`
+raises nothing, it returns empty forever, so the reopen-on-exception path never
+ran.
+
+The agent now climbs a ladder, driven only by how long the console has been
+silent:
+
+| Silence | Action |
+|---|---|
+| 120 s | close and reopen the port — the software equivalent of replugging |
+| 180 s | reset the USB device (`pnputil /restart-device`) — the replug itself |
+| 3 resets | give up, and let the 10-minute HA alert be the answer |
+
+Three points decide whether this helps or hurts:
+
+**The clock measures the console, not the port.** Reopening must not reset it,
+or the ladder loops on its first rung and never escalates.
+
+**A `reboot` buys three minutes of grace.** Applying a roster ends in `reboot`,
+so the doorbell legitimately goes quiet for about a minute. Without the grace
+the agent would fight its own maintenance — apply, reboot, silence, USB reset,
+longer silence, USB reset — and every *Apply* would fill the log with
+recoveries, destroying the one signal the ladder exists for. The grace is set
+in `send_line` rather than in `/apply`, so a hand-sent `reboot` is covered too.
+
+**The USB reset needs administrator rights**, so the scheduled task must run
+with highest privileges. Denied, it says so rather than pretending to heal.
+
+The ladder's timing logic is covered by
+[`agent/test_recovery_ladder.py`](agent/test_recovery_ladder.py), which drives a
+fake clock — no serial port, no hardware.

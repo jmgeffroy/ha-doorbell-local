@@ -1,0 +1,180 @@
+"""Teste l'echelle de reprise d'une console muette.
+
+Sans port serie, sans thread, avec une horloge pilotee : l'echelle n'est que
+de la logique temporelle, et ses deux pieges ne se voient qu'en faisant
+defiler le temps.
+
+    python3 agent/test_recovery_ladder.py
+"""
+from __future__ import annotations
+
+import importlib.util
+import shutil
+import sys
+import tempfile
+import threading
+import types
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def load_agent():
+    """Importe l'agent sans ouvrir de port ni demarrer de thread lecteur.
+
+    On le copie a cote d'un `doorbells.json` VIDE : sans doorbell declaree, la
+    construction des liens ne cree aucun thread. C'est aussi pourquoi on ne
+    peut pas simplement importer le module en place.
+    """
+    sys.modules["serial"] = types.SimpleNamespace(
+        Serial=object, SerialException=Exception
+    )
+    tmp = Path(tempfile.mkdtemp(prefix="doorbell-test-"))
+    target = tmp / "agent_under_test.py"
+    shutil.copy(HERE / "doorbell_uart_agent.py", target)
+    (tmp / "doorbells.json").write_text(
+        '{"token": "test-token-not-the-real-one", "doorbells": {}}',
+        encoding="utf-8",
+    )
+    spec = importlib.util.spec_from_file_location("agent_under_test", target)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+agent = load_agent()
+
+CLOCK = {"now": 1000.0}
+agent.time = types.SimpleNamespace(time=lambda: CLOCK["now"], sleep=lambda s: None)
+
+LOG: list[str] = []
+agent.print = lambda *args, **kw: LOG.append(" ".join(str(a) for a in args))
+
+USB_RESETS: list[str] = []
+agent.usb_reset = lambda port: (USB_RESETS.append(port), True)[1]
+
+failures: list[str] = []
+
+
+def check(case: str, expected, actual) -> None:
+    ok = expected == actual
+    if not ok:
+        failures.append(f"{case}: attendu {expected}, obtenu {actual}")
+    print(f"  {'ok   ' if ok else 'ECHEC'} {case}: {actual}")
+
+
+def make_link(spoke_at: float = 1000.0):
+    """Un Link sans son constructeur : on n'exerce que la DECISION.
+
+    Les deux actions sont neutralisees et comptees — ce qu'on teste, c'est quel
+    barreau l'echelle choisit et quand, pas la mecanique serie.
+    """
+    link = agent.Link.__new__(agent.Link)
+    link.name, link.port = "sous-sol", "COM4"
+    link._lock = threading.Lock()
+    link._ser = None
+    link._last_line_at = spoke_at
+    link._opened_at = 1000.0
+    link._quiet_until = 0.0
+    link._last_attempt = 0.0
+    link._usb_resets = 0
+    link._reopens = 0
+    link._reopen = lambda: setattr(link, "_reopens", link._reopens + 1)
+    return link
+
+
+# --- 1. Console vivante : ne toucher a rien ----------------------------------
+link = make_link()
+for now in (1000, 1060, 1119):
+    CLOCK["now"] = now
+    link._recover_if_mute()
+check("console vivante -> aucune reouverture", 0, link._reopens)
+check("console vivante -> aucun reset USB", 0, len(USB_RESETS))
+
+# --- 2. Gel : reouverture a 120 s, PUIS escalade -----------------------------
+USB_RESETS.clear()
+link = make_link(spoke_at=1000.0)
+CLOCK["now"] = 1119
+link._recover_if_mute()
+check("a 119 s -> rien", 0, link._reopens)
+
+CLOCK["now"] = 1121
+link._recover_if_mute()
+check("a 121 s -> une reouverture", 1, link._reopens)
+check("a 121 s -> pas encore de reset USB", 0, len(USB_RESETS))
+
+# LE piege : une reouverture ne doit PAS remettre l'horloge du silence a zero,
+# sinon l'echelle tourne indefiniment sur son premier barreau et n'atteint
+# jamais le reset USB. C'est le defaut qu'avait la premiere version.
+CLOCK["now"] = 1185
+link._recover_if_mute()
+check("a 185 s -> reset USB (l'echelle a monte)", 1, len(USB_RESETS))
+check("apres le reset USB -> le port est rouvert", 2, link._reopens)
+
+# --- 3. L'acharnement est borne ---------------------------------------------
+for step in range(1, 6):
+    CLOCK["now"] = 1185 + step * 61
+    link._recover_if_mute()
+check("acharnement borne", agent.MAX_USB_RESETS, len(USB_RESETS))
+check("abandon annonce une seule fois", 1, sum("abandon" in m for m in LOG))
+
+# --- 4. La console reparle : le compteur repart de zero ----------------------
+link._usb_resets = 0
+link._last_line_at = CLOCK["now"]
+link._last_attempt = 0.0
+CLOCK["now"] += 10
+link._recover_if_mute()
+check("console revenue -> on la laisse tranquille",
+      agent.MAX_USB_RESETS, len(USB_RESETS))
+
+# --- 5. LE SURSIS : un reboot ne doit rien declencher ------------------------
+# Ce que pose send_line("reboot"). Sans lui, l'agent se battrait contre notre
+# propre maintenance : apply -> reboot -> silence -> reset USB -> en boucle.
+USB_RESETS.clear()
+link = make_link(spoke_at=1000.0)
+CLOCK["now"] = 1000.0
+link._quiet_until = CLOCK["now"] + agent.REBOOT_GRACE
+for now in (1121, 1170, 1179):
+    CLOCK["now"] = now
+    link._recover_if_mute()
+check("pendant le sursis -> aucune reouverture", 0, link._reopens)
+check("pendant le sursis -> aucun reset USB", 0, len(USB_RESETS))
+
+CLOCK["now"] = 1181
+link._recover_if_mute()
+check("sursis expire et toujours muet -> l'echelle reprend", 1, len(USB_RESETS))
+
+# --- 6. Un port qu'on n'arrive meme plus a OUVRIR doit escalader aussi -------
+# On exerce ici le vrai site d'appel, dans `_reader` : sans cet appel, le cas
+# « open() echoue » tournait en rond sans jamais atteindre le reset USB.
+class Escalated(Exception):
+    pass
+
+
+probe = agent.Link.__new__(agent.Link)
+probe.name, probe.port = "sous-sol", "COM4"
+probe._lock = threading.Lock()
+probe._ser = None
+probe._open = lambda tries=0: None          # le port refuse de s'ouvrir
+probe._recovered = 0
+
+
+def _escalate() -> None:
+    probe._recovered += 1
+    raise Escalated                          # seule facon de sortir de la boucle
+
+
+probe._recover_if_mute = _escalate
+try:
+    probe._reader()
+except Escalated:
+    pass
+check("port impossible a ouvrir -> l'echelle est sollicitee", 1, probe._recovered)
+
+print()
+if failures:
+    print("ECHECS :")
+    for failure in failures:
+        print("  -", failure)
+    sys.exit(1)
+print("tout passe")

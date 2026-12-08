@@ -28,6 +28,9 @@ Endpoints (jeton partagé obligatoire dans l'en-tête X-Token) :
   GET  /health                     -> silence_s par doorbell (surveillance HA)
   POST /relay?id=<porte>           -> impulsion temporisee sur le relais Modbus
 
+Une console muette est reprise automatiquement (voir ECHELLE DE REPRISE) :
+reouverture du port, puis reinitialisation du peripherique USB.
+
 SÉCURITÉ : cet agent relaie des SHELLS ROOT. À n'exposer que sur un LAN de
 confiance (idéalement un VLAN isolé), change le TOKEN, ne l'ouvre JAMAIS sur Internet.
 """
@@ -37,6 +40,8 @@ import json
 import re
 import socket
 import struct
+import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -106,6 +111,29 @@ NEVER_SPOKE = 99999.0
 
 # Pause entre deux commandes d'une meme sequence (secondes).
 STEP_PAUSE = 1.0
+
+# ----------------------- ECHELLE DE REPRISE -----------------------
+# Une console de doorbell parle en permanence : son silence est TOUJOURS une
+# panne (voir Link.health). L'agent mesurait ce silence et le publiait sans
+# jamais agir — le detecteur existait, l'actionneur manquait, et il fallait
+# aller debrancher l'adaptateur a la main. Quatre fois en 2026.
+#
+# Le gel observe n'est pas celui que `_reader` rattrapait : `read()` ne leve
+# rien, elle rend du vide indefiniment. D'ou une echelle, du plus doux au plus
+# brutal, declenchee par la seule duree du silence.
+SILENCE_REOPEN = 120.0      # fermer/rouvrir le port : l'equivalent logiciel du rebranchement
+SILENCE_USB_RESET = 180.0   # reinitialiser le peripherique USB : le rebranchement lui-meme
+RETRY_INTERVAL = 60.0       # delai minimal entre deux tentatives
+# Au-dela, on renonce : un port qu'on a deja arrache trois fois ne reviendra
+# pas en l'arrachant une quatrieme, et l'alerte HA (10 min) doit prendre le
+# relais plutot qu'une machine qui s'acharne sur l'USB toute la nuit.
+MAX_USB_RESETS = 3
+# Un `reboot` envoye a la doorbell la fait taire ~1 min LEGITIMEMENT. Sans ce
+# sursis, l'echelle se declencherait contre notre propre maintenance : apply ->
+# reboot -> silence -> reset USB -> silence prolonge -> reset USB... en boucle,
+# et le journal se remplirait de reprises a chaque Appliquer, ce qui ruinerait
+# le seul signal pour lequel cette echelle existe.
+REBOOT_GRACE = 180.0
 
 
 def apply_steps(file_url: str) -> list[str]:
@@ -179,6 +207,46 @@ def modbus_flash(host: str, port: int, unit: int, channel: int, tenths: int) -> 
             raise OSError(f"exception Modbus {rest[1] if len(rest) > 1 else '?'}")
 
 
+def usb_reset(port: str) -> bool:
+    """Reinitialise le peripherique USB qui porte `port` — le rebranchement, en commande.
+
+    Windows seulement, et il faut les droits administrateur : la tache planifiee
+    doit tourner « avec les autorisations maximales ». Sans eux, `pnputil`
+    refuse, et on le DIT — un echec silencieux ici donnerait l'illusion d'un
+    agent qui se soigne.
+    """
+    if sys.platform != "win32":
+        print(f"[{port}] reinitialisation USB non implementee sur {sys.platform}")
+        return False
+    # pnputil /restart-device existe depuis Windows 10 2004 ; Disable/Enable-PnpDevice
+    # sert de repli et correspond plus exactement a un debranchement.
+    script = (
+        f"$d = Get-PnpDevice -Class Ports | Where-Object {{ $_.FriendlyName -like '*({port})*' }}"
+        " | Select-Object -First 1;"
+        "if (-not $d) { Write-Error 'port absent de Get-PnpDevice'; exit 2 };"
+        "$id = $d.InstanceId;"
+        "pnputil /restart-device \"$id\";"
+        "if ($LASTEXITCODE -ne 0) {"
+        "  Disable-PnpDevice -InstanceId $id -Confirm:$false;"
+        "  Start-Sleep -Seconds 2;"
+        "  Enable-PnpDevice -InstanceId $id -Confirm:$false }"
+    )
+    try:
+        done = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=60,
+        )
+    except Exception as err:  # noqa: BLE001
+        print(f"[{port}] reinitialisation USB impossible : {err}")
+        return False
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout or "").strip().replace("\n", " ")[:200]
+        print(f"[{port}] reinitialisation USB refusee (code {done.returncode}) : {detail}")
+        return False
+    print(f"[{port}] peripherique USB reinitialise")
+    return True
+
+
 def relay_alive() -> bool | None:
     """Le boitier de relais repond-il ? None si aucun n'est configure."""
     if not RELAYS:
@@ -213,15 +281,41 @@ class Link:
         # apprentissage cote HA — on lit l'UID sans passer par le menu
         # d'administration de la doorbell.
         self._last_card: dict | None = None
+        # --- etat de l'echelle de reprise ---
+        # Instant d'ouverture du port : reference de silence tant qu'aucune
+        # ligne n'est arrivee. Sans elle, une doorbell qui n'a jamais parle
+        # declencherait l'echelle des la premiere seconde.
+        self._opened_at = 0.0
+        # Sursis : la doorbell redemarre, son silence est normal (REBOOT_GRACE).
+        self._quiet_until = 0.0
+        self._last_attempt = 0.0
+        self._usb_resets = 0
         threading.Thread(target=self._reader, daemon=True).start()
 
-    def _open(self) -> serial.Serial:
+    def _open(self, tries: int = 0) -> serial.Serial | None:
+        """Ouvre le port serie.
+
+        `tries = 0` : indefiniment, pour le demarrage de l'agent. Sinon on rend
+        None apres `tries` echecs — la reprise ne doit PAS garder le verrou
+        pendant qu'un port est injoignable, sinon un `apply` en attente se
+        bloquerait derriere elle au lieu d'echouer vite et de le dire.
+        """
+        attempt = 0
         while True:
             try:
                 s = serial.Serial(self.port, BAUD, timeout=1)
+                # UNE SEULE FOIS : c'est l'origine du compteur de silence tant
+                # qu'aucune ligne n'est arrivee. La remettre a jour a chaque
+                # reouverture ferait retomber `mute` a zero, et l'echelle
+                # tournerait indefiniment sur son premier barreau.
+                self._opened_at = self._opened_at or time.time()
                 print(f"[{self.name}] port {self.port} @ {BAUD} ouvert")
                 return s
             except Exception as err:  # noqa: BLE001
+                attempt += 1
+                if tries and attempt >= tries:
+                    print(f"[{self.name}] {self.port} injoignable ({err})")
+                    return None
                 print(f"[{self.name}] echec ouverture {self.port}: {err} - retry 3 s")
                 time.sleep(3)
 
@@ -229,6 +323,18 @@ class Link:
         self._ser = self._open()
         buf = b""
         while True:
+            if self._ser is None:
+                # Port perdu : on reessaie sans tenir le verrou.
+                time.sleep(3)
+                with self._lock:
+                    self._ser = self._open(tries=1)
+                if self._ser is None:
+                    # Un port qu'on n'arrive meme plus a OUVRIR releve de la
+                    # MEME echelle : c'est alors le peripherique USB qu'il faut
+                    # reinitialiser, pas le descripteur. Sans cet appel, ce cas
+                    # tournait en rond indefiniment sans jamais escalader.
+                    self._recover_if_mute()
+                continue
             try:
                 data = self._ser.read(256)
                 if data:
@@ -238,12 +344,76 @@ class Link:
                         line = raw.decode(errors="replace").rstrip("\r")
                         self._lines.append(line)
                         self._last_line_at = time.time()
+                        self._usb_resets = 0   # la console reparle : on repart a zero
                         self._watch(line)
+                else:
+                    # `read` rend du vide au bout de son timeout d'une seconde.
+                    # C'est ICI que se voit le gel : aucune exception, aucune
+                    # donnee. Le seul endroit d'ou l'echelle peut partir.
+                    self._recover_if_mute()
             except Exception as err:  # noqa: BLE001
+                # Debranchement franc : `read` leve, et cette branche suffisait
+                # jusqu'ici. Elle ne couvre PAS le gel, d'ou _recover_if_mute.
                 print(f"[{self.name}] lecture: {err} - reouverture")
                 time.sleep(1)
                 with self._lock:
-                    self._ser = self._open()
+                    self._ser = self._open(tries=1)
+
+    # -- echelle de reprise -------------------------------------------------
+    def _mute_for(self) -> float:
+        """Depuis combien de temps la console se tait, pour l'echelle seule.
+
+        Reference : la derniere ligne recue, ou a defaut le premier instant
+        d'ouverture du port. On mesure le silence de LA CONSOLE, pas celui du
+        port — une reouverture ne remet donc rien a zero, et c'est ce qui
+        permet a l'echelle de passer au barreau suivant.
+
+        `health()` garde sa semantique propre : `silence_s` vaut None tant que
+        rien n'est jamais arrive, et HA en fait NEVER_SPOKE.
+        """
+        return time.time() - (self._last_line_at or self._opened_at)
+
+    def _recover_if_mute(self) -> None:
+        """Rouvre le port, puis reinitialise l'USB, quand la console se tait."""
+        now = time.time()
+        if now < self._quiet_until:
+            return                      # la doorbell redemarre : silence legitime
+        mute = self._mute_for()
+        if mute < SILENCE_REOPEN:
+            return
+        if now - self._last_attempt < RETRY_INTERVAL:
+            return                      # laisser a la console le temps de reparler
+        self._last_attempt = now
+
+        if mute < SILENCE_USB_RESET:
+            print(f"[{self.name}] muet depuis {mute:.0f} s - reouverture du port")
+            self._reopen()
+            return
+
+        if self._usb_resets >= MAX_USB_RESETS:
+            # Une seule ligne, et on se tait : inonder le journal ferait perdre
+            # de vue l'alerte HA, qui est desormais le bon niveau de reponse.
+            if self._usb_resets == MAX_USB_RESETS:
+                self._usb_resets += 1
+                print(f"[{self.name}] muet depuis {mute:.0f} s - "
+                      f"{MAX_USB_RESETS} reinitialisations sans effet, abandon "
+                      f"(l'alerte HA prend le relais)")
+            return
+
+        self._usb_resets += 1
+        print(f"[{self.name}] muet depuis {mute:.0f} s - reinitialisation USB "
+              f"({self._usb_resets}/{MAX_USB_RESETS})")
+        if usb_reset(self.port):
+            self._reopen()
+
+    def _reopen(self) -> None:
+        with self._lock:
+            try:
+                if self._ser:
+                    self._ser.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._ser = self._open(tries=5)
 
     # -- detection d'ouverture ---------------------------------------------
     def _watch(self, line: str) -> None:
@@ -311,7 +481,18 @@ class Link:
             print(f"[{self.name}] webhook injoignable: {err}")
 
     def send_line(self, cmd: str) -> None:
+        # `reboot` fait taire la doorbell ~1 min LEGITIMEMENT. On s'accorde un
+        # sursis pour que l'echelle de reprise ne se declenche pas contre notre
+        # propre maintenance : apply -> reboot -> silence -> reset USB ->
+        # silence prolonge -> reset USB... Pose ici et non dans /apply, pour
+        # couvrir aussi un `reboot` lance a la main par /send.
+        if "reboot" in cmd:
+            self._quiet_until = time.time() + REBOOT_GRACE
         with self._lock:
+            if self._ser is None:
+                # Le dire, et non pas lever un AttributeError obscur : un apply
+                # qui n'est pas parti doit se voir dans Home Assistant.
+                raise OSError(f"{self.port} ferme : commande non envoyee")
             self._ser.write(b"\x15")   # Ctrl-U : efface toute saisie résiduelle
             self._ser.flush()
             time.sleep(0.25)
@@ -355,6 +536,10 @@ class Link:
             # de la doorbell, un evenement « badge vu » sur ce canal OUVRIRAIT
             # LA PORTE a toute carte inconnue.
             "last_card": card,
+            # Etat de l'echelle de reprise, pour qu'une console rattrapee
+            # toute seule laisse quand meme une trace visible.
+            "quiet_grace_s": max(0.0, round(self._quiet_until - now, 1)),
+            "usb_resets": self._usb_resets,
         }
 
     def tail(self, n: int = 60) -> list[str]:
@@ -463,10 +648,18 @@ class Handler(BaseHTTPRequestHandler):
             link = self._link(name)
             if link:
                 steps = apply_steps(link.file_url)
-                for i, step in enumerate(steps):
-                    link.send_line(step)
-                    if i + 1 < len(steps):
-                        time.sleep(STEP_PAUSE)
+                # Un apply qui ne part pas DOIT repondre en erreur : HA le lit
+                # dans `response_variable` et te notifie. Trois echecs
+                # silencieux en deux jours ont deja coute assez cher.
+                try:
+                    for i, step in enumerate(steps):
+                        link.send_line(step)
+                        if i + 1 < len(steps):
+                            time.sleep(STEP_PAUSE)
+                except Exception as err:  # noqa: BLE001
+                    print(f"[{link.name}] apply: {err}")
+                    self._json(502, {"error": str(err), "id": link.name})
+                    return
                 self._json(200, {"status": "apply sent", "id": link.name,
                                  "steps": len(steps)})
         elif parsed.path == "/send":
@@ -477,7 +670,11 @@ class Handler(BaseHTTPRequestHandler):
             if not cmd:
                 self._json(400, {"error": "missing cmd"})
                 return
-            link.send_line(cmd)
+            try:
+                link.send_line(cmd)
+            except Exception as err:  # noqa: BLE001
+                self._json(502, {"error": str(err), "id": link.name})
+                return
             self._json(200, {"status": "sent", "id": link.name, "cmd": cmd})
         else:
             self._json(404, {"error": "not found"})
