@@ -51,6 +51,7 @@ LOG: list[str] = []
 agent.print = lambda *args, **kw: LOG.append(" ".join(str(a) for a in args))
 
 USB_RESETS: list[str] = []
+REAL_USB_RESET = agent.usb_reset          # avant qu'on la remplace par le leurre
 agent.usb_reset = lambda port: (USB_RESETS.append(port), True)[1]
 
 failures: list[str] = []
@@ -189,6 +190,28 @@ check("jamais ouvert, 121 s -> une reouverture", 1, never._reopens)
 CLOCK["now"] = 1185
 never._recover_if_mute()
 check("jamais ouvert, 185 s -> reset USB", 1, len(USB_RESETS))
+
+# --- 8. usb_reset ne doit pas mourir sur l'encodage de PowerShell ------------
+# Bug de production du 09/12/2026 : `subprocess.run(..., text=True)` decodait
+# en cp1252 ce que PowerShell ecrit en OEM (cp850 sur un Windows francais), et
+# le fil lecteur mourait sur `UnicodeDecodeError: byte 0x90`.
+real_sys, real_subprocess = agent.sys, agent.subprocess
+agent.sys = types.SimpleNamespace(platform="win32")
+agent.subprocess = types.SimpleNamespace(
+    run=lambda *a, **kw: types.SimpleNamespace(
+        returncode=1, stdout=b"", stderr=b"Echec \x90 du redemarrage"
+    )
+)
+try:
+    refused = REAL_USB_RESET("COM4")
+    crashed = False
+except Exception:  # noqa: BLE001
+    refused, crashed = None, True
+agent.sys, agent.subprocess = real_sys, real_subprocess
+check("sortie PowerShell non-UTF8 -> pas d'exception", False, crashed)
+check("sortie PowerShell non-UTF8 -> echec annonce", False, refused)
+check("la raison est journalisee",
+      True, any("refusee" in m for m in LOG))
 
 print()
 if failures:

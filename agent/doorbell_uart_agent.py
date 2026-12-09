@@ -232,15 +232,21 @@ def usb_reset(port: str) -> bool:
         "  Enable-PnpDevice -InstanceId $id -Confirm:$false }"
     )
     try:
+        # PAS de `text=True` : PowerShell repond dans l'encodage OEM de la
+        # console (cp850 sur un Windows francais), que Python decoderait en
+        # cp1252 — et le fil lecteur de subprocess meurt sur un
+        # `UnicodeDecodeError`. Vu en production le 09/12/2026 : l'octet 0x90
+        # suffisait. On lit des octets et on decode en tolerant l'erreur.
         done = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, timeout=60,
         )
     except Exception as err:  # noqa: BLE001
         print(f"[{port}] reinitialisation USB impossible : {err}")
         return False
     if done.returncode != 0:
-        detail = (done.stderr or done.stdout or "").strip().replace("\n", " ")[:200]
+        raw = done.stderr or done.stdout or b""
+        detail = raw.decode("utf-8", errors="replace").strip().replace("\n", " ")[:200]
         print(f"[{port}] reinitialisation USB refusee (code {done.returncode}) : {detail}")
         return False
     print(f"[{port}] peripherique USB reinitialise")
