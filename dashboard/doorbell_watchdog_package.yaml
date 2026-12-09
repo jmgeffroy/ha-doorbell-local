@@ -33,6 +33,10 @@ rest:
         state_class: measurement
         json_attributes:
           - doorbells
+          # Les portes effectivement muettes. Sans elles, l'alerte dit « l'agent
+          # ne repond plus » sans dire laquelle — et on part chercher la panne
+          # sur la mauvaise porte.
+          - down
 
 template:
   - binary_sensor:
@@ -49,6 +53,18 @@ template:
              or (s | float(9999)) > 120 }}
 
 automation:
+  # ---------------------------------------------------------------------------
+  # POURQUOI CETTE AUTOMATISATION A DEUX DECLENCHEURS.
+  #
+  # Le 09/12/2026 : la console d'une doorbell s'est tue, le capteur est passe en
+  # panne, l'alerte est partie — UNE FOIS, la veille au soir. Vingt-cinq heures
+  # plus tard la porte ne s'ouvrait toujours pas, et plus aucun message n'etait
+  # parti, parce qu'un declencheur `to: "on"` ne part qu'au FRONT MONTANT. Le
+  # capteur etait deja `on`, donc plus de front, donc plus rien a dire.
+  #
+  # Une alerte unique au debut d'une panne longue ne vaut que si on la voit a
+  # la seconde ou elle part. D'ou le rappel periodique tant que la panne dure.
+  # ---------------------------------------------------------------------------
   - alias: "Doorbell — alerte agent muet"
     id: doorbell_agent_muet
     mode: single
@@ -56,20 +72,41 @@ automation:
       - trigger: state
         entity_id: binary_sensor.doorbell_agent_en_panne
         to: "on"
+      # Heures EXPLICITES, pas un `time_pattern: /6` : celui-la sonnerait a
+      # minuit et a 6 h pour une panne qu'on ne reparera pas de nuit. Le front
+      # montant ci-dessus previent immediatement, a n'importe quelle heure ;
+      # ces trois-la sont les rappels, dont un avant de partir le matin.
+      - trigger: time
+        at: ["08:00:00", "13:00:00", "19:00:00"]
+    conditions:
+      - condition: state
+        entity_id: binary_sensor.doorbell_agent_en_panne
+        state: "on"
+    variables:
+      # `down` vaut None quand l'agent lui-meme est injoignable : le capteur est
+      # alors `unavailable` et n'a plus d'attributs.
+      muettes: >-
+        {% set d = state_attr('sensor.doorbell_agent_silence', 'down') %}
+        {{ 'agent injoignable' if d is none or d | length == 0
+           else d | join(', ') }}
     actions:
+      # LE canal qui compte : celui qui te joint sans que tu ouvres quoi que ce
+      # soit. Remplace par TON service (Outils de developpement -> Actions,
+      # tape `notify.mobile_app`). Une surveillance dont la seule sortie est une
+      # banniere DANS Home Assistant ne previent personne — c'est la lecon du
+      # 09/12/2026, et elle a coute une soiree.
+      # - action: notify.mobile_app_TON_TELEPHONE
+      #   data:
+      #     title: "Doorbell hors service"
+      #     message: >-
+      #       Les badges et les codes n'ouvrent plus : {{ muettes }}.
       - action: persistent_notification.create
         data:
           notification_id: doorbell_agent
           title: "Doorbell : l'agent ne répond plus"
           message: >-
-            Les codes au clavier n'ouvrent plus les portes.
-            Détail par doorbell : {{ state_attr('sensor.doorbell_agent_silence',
-            'doorbells') }}
-      # Décommente et mets TON service notify pour être prévenu sur le téléphone.
-      # - action: notify.mobile_app_ton_telephone
-      #   data:
-      #     title: "Doorbell hors service"
-      #     message: "L'agent UART ne répond plus — les codes n'ouvrent plus."
+            Les badges et les codes n'ouvrent plus les portes : {{ muettes }}.
+            Détail : {{ state_attr('sensor.doorbell_agent_silence', 'doorbells') }}
 
   - alias: "Doorbell — agent revenu"
     id: doorbell_agent_revenu
@@ -82,3 +119,9 @@ automation:
       - action: persistent_notification.dismiss
         data:
           notification_id: doorbell_agent
+      # Dire aussi que c'est revenu : sans ca, on ne sait jamais si le silence
+      # qui suit une alerte veut dire « repare » ou « toujours en panne ».
+      # - action: notify.mobile_app_TON_TELEPHONE
+      #   data:
+      #     title: "Doorbell"
+      #     message: "Les portes répondent de nouveau."
