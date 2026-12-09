@@ -207,30 +207,27 @@ def modbus_flash(host: str, port: int, unit: int, channel: int, tenths: int) -> 
             raise OSError(f"exception Modbus {rest[1] if len(rest) > 1 else '?'}")
 
 
-def usb_reset(port: str) -> bool:
-    """Reinitialise le peripherique USB qui porte `port` — le rebranchement, en commande.
+# Script PowerShell commun : retrouve le peripherique qui porte `port`, puis
+# fait ce que `body` demande de son `$id`.
+_PS_FIND_PORT = (
+    "$d = Get-PnpDevice -Class Ports"
+    " | Where-Object {{ $_.FriendlyName -like '*({port})*' }}"
+    " | Select-Object -First 1;"
+    "if (-not $d) {{ Write-Error 'port absent de Get-PnpDevice'; exit 2 }};"
+    "$id = $d.InstanceId;"
+)
 
-    Windows seulement, et il faut les droits administrateur : la tache planifiee
-    doit tourner « avec les autorisations maximales ». Sans eux, `pnputil`
-    refuse, et on le DIT — un echec silencieux ici donnerait l'illusion d'un
-    agent qui se soigne.
+
+def _powershell(script: str, port: str, what: str) -> bool:
+    """Execute `script`, dit pourquoi en cas d'echec, et rend le verdict.
+
+    Droits administrateur requis : la tache planifiee doit tourner « avec les
+    autorisations maximales ». Sans eux la commande refuse, et on le DIT — un
+    echec silencieux ici donnerait l'illusion d'un agent qui se soigne.
     """
     if sys.platform != "win32":
-        print(f"[{port}] reinitialisation USB non implementee sur {sys.platform}")
+        print(f"[{port}] {what} non implementee sur {sys.platform}")
         return False
-    # pnputil /restart-device existe depuis Windows 10 2004 ; Disable/Enable-PnpDevice
-    # sert de repli et correspond plus exactement a un debranchement.
-    script = (
-        f"$d = Get-PnpDevice -Class Ports | Where-Object {{ $_.FriendlyName -like '*({port})*' }}"
-        " | Select-Object -First 1;"
-        "if (-not $d) { Write-Error 'port absent de Get-PnpDevice'; exit 2 };"
-        "$id = $d.InstanceId;"
-        "pnputil /restart-device \"$id\";"
-        "if ($LASTEXITCODE -ne 0) {"
-        "  Disable-PnpDevice -InstanceId $id -Confirm:$false;"
-        "  Start-Sleep -Seconds 2;"
-        "  Enable-PnpDevice -InstanceId $id -Confirm:$false }"
-    )
     try:
         # PAS de `text=True` : PowerShell repond dans l'encodage OEM de la
         # console (cp850 sur un Windows francais), que Python decoderait en
@@ -242,15 +239,64 @@ def usb_reset(port: str) -> bool:
             capture_output=True, timeout=60,
         )
     except Exception as err:  # noqa: BLE001
-        print(f"[{port}] reinitialisation USB impossible : {err}")
+        print(f"[{port}] {what} impossible : {err}")
         return False
     if done.returncode != 0:
         raw = done.stderr or done.stdout or b""
         detail = raw.decode("utf-8", errors="replace").strip().replace("\n", " ")[:200]
-        print(f"[{port}] reinitialisation USB refusee (code {done.returncode}) : {detail}")
+        print(f"[{port}] {what} refusee (code {done.returncode}) : {detail}")
         return False
-    print(f"[{port}] peripherique USB reinitialise")
+    print(f"[{port}] {what} effectuee")
     return True
+
+
+def usb_reset(port: str) -> bool:
+    """Coupe et rend le courant au peripherique — le debranchement, en commande.
+
+    On fait `Disable-PnpDevice` / `Enable-PnpDevice` D'ABORD, et `pnputil
+    /restart-device` seulement en repli. C'est l'inverse de la premiere
+    version, et c'est la lecon du 09/12/2026 : `pnputil` a rendu le code 0
+    TROIS FOIS d'affilee — « peripherique USB reinitialise » dans le journal,
+    port rouvert — sur un adaptateur qui est reste parfaitement mort. Un
+    debranchement a la main l'a reveille en cinq secondes. Son redemarrage est
+    trop leger, et comme il reussit, le repli ne s'executait jamais.
+    """
+    script = _PS_FIND_PORT.format(port=port) + (
+        "try {"
+        "  Disable-PnpDevice -InstanceId $id -Confirm:$false -ErrorAction Stop;"
+        "  Start-Sleep -Seconds 2;"
+        "  Enable-PnpDevice -InstanceId $id -Confirm:$false -ErrorAction Stop"
+        "} catch {"
+        "  pnputil /restart-device \"$id\";"
+        "  if ($LASTEXITCODE -ne 0) { throw }"
+        "}"
+    )
+    return _powershell(script, port, "reinitialisation du peripherique")
+
+
+def usb_hub_reset(port: str) -> bool:
+    """Reinitialise le HUB qui porte ce port — et donc TOUTES ses voies.
+
+    Dernier recours seulement : les autres doorbells branchees sur le meme
+    repartiteur perdent leur console une seconde. C'est assume, parce qu'une
+    voie de hub dont les lignes de donnees lachent ne se repare pas en
+    reinitialisant ce qui est au bout (vu le 08/12/2026 : alimentation
+    presente, descripteurs illisibles).
+
+    GARDE-FOU : on refuse tout parent qui ne soit pas un hub externe. Un
+    peripherique branche en direct a pour parent un ROOT_HUB, et le couper
+    emporterait clavier et souris avec lui.
+    """
+    script = _PS_FIND_PORT.format(port=port) + (
+        "$parent = (Get-PnpDeviceProperty -InstanceId $id"
+        " -KeyName 'DEVPKEY_Device_Parent').Data;"
+        "if ($parent -notlike 'USB\\VID_*') {"
+        "  Write-Error \"parent non reinitialisable: $parent\"; exit 3 };"
+        "Disable-PnpDevice -InstanceId $parent -Confirm:$false -ErrorAction Stop;"
+        "Start-Sleep -Seconds 3;"
+        "Enable-PnpDevice -InstanceId $parent -Confirm:$false -ErrorAction Stop"
+    )
+    return _powershell(script, port, "reinitialisation du hub")
 
 
 def relay_alive() -> bool | None:
@@ -410,9 +456,16 @@ class Link:
             return
 
         self._usb_resets += 1
-        print(f"[{self.name}] muet depuis {mute:.0f} s - reinitialisation USB "
-              f"({self._usb_resets}/{MAX_USB_RESETS})")
-        if usb_reset(self.port):
+        # Le DERNIER essai s'en prend au hub, pas au peripherique : une voie de
+        # repartiteur dont les lignes de donnees lachent ne se repare pas en
+        # reinitialisant ce qui est au bout. Les autres doorbells du meme hub
+        # perdent leur console une seconde — assume, puisqu'on en est au
+        # dernier recours.
+        last = self._usb_resets >= MAX_USB_RESETS
+        target = "hub" if last else "peripherique"
+        print(f"[{self.name}] muet depuis {mute:.0f} s - reinitialisation "
+              f"{target} ({self._usb_resets}/{MAX_USB_RESETS})")
+        if (usb_hub_reset if last else usb_reset)(self.port):
             self._reopen()
 
     def _reopen(self) -> None:

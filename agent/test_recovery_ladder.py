@@ -51,8 +51,10 @@ LOG: list[str] = []
 agent.print = lambda *args, **kw: LOG.append(" ".join(str(a) for a in args))
 
 USB_RESETS: list[str] = []
+HUB_RESETS: list[str] = []
 REAL_USB_RESET = agent.usb_reset          # avant qu'on la remplace par le leurre
 agent.usb_reset = lambda port: (USB_RESETS.append(port), True)[1]
+agent.usb_hub_reset = lambda port: (HUB_RESETS.append(port), True)[1]
 
 failures: list[str] = []
 
@@ -109,14 +111,17 @@ check("a 121 s -> pas encore de reset USB", 0, len(USB_RESETS))
 # jamais le reset USB. C'est le defaut qu'avait la premiere version.
 CLOCK["now"] = 1185
 link._recover_if_mute()
-check("a 185 s -> reset USB (l'echelle a monte)", 1, len(USB_RESETS))
+check("a 185 s -> reset du peripherique (l'echelle a monte)", 1, len(USB_RESETS))
 check("apres le reset USB -> le port est rouvert", 2, link._reopens)
 
 # --- 3. L'acharnement est borne ---------------------------------------------
 for step in range(1, 6):
     CLOCK["now"] = 1185 + step * 61
     link._recover_if_mute()
-check("acharnement borne", agent.MAX_USB_RESETS, len(USB_RESETS))
+# Les deux premiers essais visent le peripherique, le DERNIER vise le hub :
+# une voie de repartiteur morte ne se repare pas par le bout.
+check("essais sur le peripherique", agent.MAX_USB_RESETS - 1, len(USB_RESETS))
+check("dernier essai sur le hub", 1, len(HUB_RESETS))
 check("abandon annonce une seule fois", 1, sum("abandon" in m for m in LOG))
 
 # --- 4. La console reparle : le compteur repart de zero ----------------------
@@ -126,7 +131,7 @@ link._last_attempt = 0.0
 CLOCK["now"] += 10
 link._recover_if_mute()
 check("console revenue -> on la laisse tranquille",
-      agent.MAX_USB_RESETS, len(USB_RESETS))
+      agent.MAX_USB_RESETS - 1, len(USB_RESETS))
 
 # --- 5. LE SURSIS : un reboot ne doit rien declencher ------------------------
 # Ce que pose send_line("reboot"). Sans lui, l'agent se battrait contre notre

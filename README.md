@@ -419,9 +419,23 @@ silent:
 
 | Silence | Action |
 |---|---|
-| 120 s | close and reopen the port — the software equivalent of replugging |
-| 180 s | reset the USB device (`pnputil /restart-device`) — the replug itself |
-| 3 resets | give up, and let the 10-minute HA alert be the answer |
+| 120 s | close and reopen the port |
+| 180 s, 240 s | cut and restore power to the device (`Disable-PnpDevice` / `Enable-PnpDevice`) — the replug itself |
+| 300 s | reset the **hub** the port hangs off, and with it every other port on it |
+| after that | give up, and let the 10-minute HA alert be the answer |
+
+**`pnputil /restart-device` is not a replug.** It was the first rung's tool, and
+on 2026-12-09 it returned success three times running — *"peripherique USB
+reinitialise"* in the log, port reopened — on an adapter that stayed stone dead;
+unplugging it by hand revived it in five seconds. Its restart is too light, and
+because it *succeeds*, the `Disable`/`Enable` fallback behind it never ran. The
+order is now reversed, and `pnputil` is only the fallback.
+
+**The last rung goes for the hub**, because a hub port whose data lines fail is
+not repaired by resetting what is plugged into it — power kept arriving while
+the descriptors stayed unreadable (2026-12-08). It refuses any parent that is
+not an external hub: a device plugged straight into the machine has a root hub
+for a parent, and cutting that would take the keyboard with it.
 
 Four points decide whether this helps or hurts:
 
@@ -446,6 +460,12 @@ in `send_line` rather than in `/apply`, so a hand-sent `reboot` is covered too.
 
 **The USB reset needs administrator rights**, so the scheduled task must run
 with highest privileges. Denied, it says so rather than pretending to heal.
+
+**And it does not cover every failure.** These rungs revive an adapter that is
+*frozen but enumerated*. One that has left the bus — Windows error 31, *device
+descriptor request failed* — cannot be restarted by anything, because there is
+nothing to restart; that one was a dying hub port, and only new hardware or a
+different port fixes it.
 
 The ladder's timing logic is covered by
 [`agent/test_recovery_ladder.py`](agent/test_recovery_ladder.py), which drives a
