@@ -13,6 +13,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -45,7 +46,10 @@ def load_agent():
 agent = load_agent()
 
 CLOCK = {"now": 1000.0}
-agent.time = types.SimpleNamespace(time=lambda: CLOCK["now"], sleep=lambda s: None)
+agent.time = types.SimpleNamespace(
+    time=lambda: CLOCK["now"], sleep=lambda s: None,
+    strftime=time.strftime,          # `log` horodate : le leurre doit le fournir
+)
 
 LOG: list[str] = []
 REAL_LOG = agent.log                       # avant de le remplacer par le leurre
