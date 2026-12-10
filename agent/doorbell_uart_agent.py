@@ -50,6 +50,35 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+
+# Journalisation TOLERANTE : stdout est redirige vers agent.log par run.cmd, et
+# la console Windows est en cp1252. `errors="replace"` fait qu'un caractere
+# qu'elle ne sait pas encoder devient « ? » au lieu de lever.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except Exception:  # noqa: BLE001
+        pass            # flux sans reconfigure (pipe, test) : `log` suffit
+
+
+def log(msg: str) -> None:
+    """Ecrit une ligne de journal, et ne leve JAMAIS.
+
+    Le 10/12/2026 le fil surveillant — le dernier filet de la reprise — est
+    mort sur un `print`. Son `except` journalisait une exception dont le texte
+    contenait U+FFFD, que la console cp1252 ne sait pas encoder : l'ecriture
+    de l'erreur a tue le fil charge de reparer. **Journaliser ne doit jamais
+    pouvoir casser ce qui journalise.**
+    """
+    try:
+        print(msg, flush=True)
+    except Exception:  # noqa: BLE001
+        try:
+            print(msg.encode("ascii", "replace").decode("ascii"), flush=True)
+        except Exception:  # noqa: BLE001
+            pass        # tant pis pour la ligne, jamais pour le fil
+
+
 import serial  # pip install pyserial
 
 # ----------------------- À ADAPTER -----------------------
@@ -101,7 +130,7 @@ if _CONF.exists():
     TOKEN = _conf.get("token", TOKEN)
     DOORBELLS = _conf.get("doorbells", DOORBELLS)
     RELAYS = _conf.get("relays", RELAYS)
-    print(f"[agent] configuration lue dans {_CONF.name}")
+    log(f"[agent] configuration lue dans {_CONF.name}")
 # ---------------------------------------------------------
 
 
@@ -133,6 +162,7 @@ MAX_USB_RESETS = 3
 # reboot -> silence -> reset USB -> silence prolonge -> reset USB... en boucle,
 # et le journal se remplirait de reprises a chaque Appliquer, ce qui ruinerait
 # le seul signal pour lequel cette echelle existe.
+
 SUPERVISOR_TICK = 15.0      # frequence de la ronde du surveillant
 
 REBOOT_GRACE = 180.0
@@ -228,7 +258,7 @@ def _powershell(script: str, port: str, what: str) -> bool:
     echec silencieux ici donnerait l'illusion d'un agent qui se soigne.
     """
     if sys.platform != "win32":
-        print(f"[{port}] {what} non implementee sur {sys.platform}")
+        log(f"[{port}] {what} non implementee sur {sys.platform}")
         return False
     try:
         # PAS de `text=True` : PowerShell repond dans l'encodage OEM de la
@@ -241,14 +271,14 @@ def _powershell(script: str, port: str, what: str) -> bool:
             capture_output=True, timeout=60,
         )
     except Exception as err:  # noqa: BLE001
-        print(f"[{port}] {what} impossible : {err}")
+        log(f"[{port}] {what} impossible : {err}")
         return False
     if done.returncode != 0:
         raw = done.stderr or done.stdout or b""
         detail = raw.decode("utf-8", errors="replace").strip().replace("\n", " ")[:200]
-        print(f"[{port}] {what} refusee (code {done.returncode}) : {detail}")
+        log(f"[{port}] {what} refusee (code {done.returncode}) : {detail}")
         return False
-    print(f"[{port}] {what} effectuee")
+    log(f"[{port}] {what} effectuee")
     return True
 
 
@@ -367,7 +397,7 @@ class Link:
         port. C'est tout l'interet : voir la reprise ci-dessous.
         """
         if self._thread is None or not self._thread.is_alive():
-            print(f"[{self.name}] fil de lecture mort - relance")
+            log(f"[{self.name}] fil de lecture mort - relance")
             self.start_reader()
         self._recover_if_mute()
 
@@ -383,14 +413,14 @@ class Link:
         while True:
             try:
                 s = serial.Serial(self.port, BAUD, timeout=1)
-                print(f"[{self.name}] port {self.port} @ {BAUD} ouvert")
+                log(f"[{self.name}] port {self.port} @ {BAUD} ouvert")
                 return s
             except Exception as err:  # noqa: BLE001
                 attempt += 1
                 if tries and attempt >= tries:
-                    print(f"[{self.name}] {self.port} injoignable ({err})")
+                    log(f"[{self.name}] {self.port} injoignable ({err})")
                     return None
-                print(f"[{self.name}] echec ouverture {self.port}: {err} - retry 3 s")
+                log(f"[{self.name}] echec ouverture {self.port}: {err} - retry 3 s")
                 time.sleep(3)
 
     def _reader(self) -> None:
@@ -403,7 +433,7 @@ class Link:
         try:
             self._read_loop()
         except Exception as err:  # noqa: BLE001
-            print(f"[{self.name}] FIL DE LECTURE MORT ({err!r}) "
+            log(f"[{self.name}] FIL DE LECTURE MORT ({err!r}) "
                   "- le surveillant le relancera")
 
     def _read_loop(self) -> None:
@@ -441,7 +471,7 @@ class Link:
             except Exception as err:  # noqa: BLE001
                 # Debranchement franc : `read` leve. Ni le gel ni la mort de
                 # ce fil ne passent par ici — c'est le surveillant qui les voit.
-                print(f"[{self.name}] lecture: {err} - reouverture")
+                log(f"[{self.name}] lecture: {err} - reouverture")
                 time.sleep(1)
                 with self._lock:
                     self._ser = self._open(tries=1)
@@ -473,7 +503,7 @@ class Link:
         self._last_attempt = now
 
         if mute < SILENCE_USB_RESET:
-            print(f"[{self.name}] muet depuis {mute:.0f} s - reouverture du port")
+            log(f"[{self.name}] muet depuis {mute:.0f} s - reouverture du port")
             self._reopen()
             return
 
@@ -482,7 +512,7 @@ class Link:
             # de vue l'alerte HA, qui est desormais le bon niveau de reponse.
             if self._usb_resets == MAX_USB_RESETS:
                 self._usb_resets += 1
-                print(f"[{self.name}] muet depuis {mute:.0f} s - "
+                log(f"[{self.name}] muet depuis {mute:.0f} s - "
                       f"{MAX_USB_RESETS} reinitialisations sans effet, abandon "
                       f"(l'alerte HA prend le relais)")
             return
@@ -495,7 +525,7 @@ class Link:
         # dernier recours.
         last = self._usb_resets >= MAX_USB_RESETS
         target = "hub" if last else "peripherique"
-        print(f"[{self.name}] muet depuis {mute:.0f} s - reinitialisation "
+        log(f"[{self.name}] muet depuis {mute:.0f} s - reinitialisation "
               f"{target} ({self._usb_resets}/{MAX_USB_RESETS})")
         if (usb_hub_reset if last else usb_reset)(self.port):
             self._reopen()
@@ -553,7 +583,7 @@ class Link:
             user, source = self._last_user[0], self._last_user[1]
         self._last_user = None
 
-        print(f"[{self.name}] OUVERTURE (source={source} user={user})")
+        log(f"[{self.name}] OUVERTURE (source={source} user={user})")
         if self.event_url:
             threading.Thread(
                 target=self._post_event,
@@ -572,7 +602,7 @@ class Link:
             )
             urllib.request.urlopen(req, timeout=5).read()
         except Exception as err:  # noqa: BLE001
-            print(f"[{self.name}] webhook injoignable: {err}")
+            log(f"[{self.name}] webhook injoignable: {err}")
 
     def send_line(self, cmd: str) -> None:
         # `reboot` fait taire la doorbell ~1 min LEGITIMEMENT. On s'accorde un
@@ -734,10 +764,10 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as err:  # noqa: BLE001
                 # Dire l'echec, et non pas « c'est parti » : une gache qui ne
                 # s'ouvre pas doit se voir dans Home Assistant.
-                print(f"[relais] {name}: {err}")
+                log(f"[relais] {name}: {err}")
                 self._json(502, {"error": str(err), "door": name})
                 return
-            print(f"[relais] {name}: impulsion {tenths / 10:.1f} s")
+            log(f"[relais] {name}: impulsion {tenths / 10:.1f} s")
             self._json(200, {"status": "pulsed", "door": name,
                              "seconds": tenths / 10})
         elif parsed.path == "/apply":
@@ -753,7 +783,7 @@ class Handler(BaseHTTPRequestHandler):
                         if i + 1 < len(steps):
                             time.sleep(STEP_PAUSE)
                 except Exception as err:  # noqa: BLE001
-                    print(f"[{link.name}] apply: {err}")
+                    log(f"[{link.name}] apply: {err}")
                     self._json(502, {"error": str(err), "id": link.name})
                     return
                 self._json(200, {"status": "apply sent", "id": link.name,
@@ -824,7 +854,7 @@ def supervisor() -> None:
                 link.supervise()
             except Exception as err:  # noqa: BLE001
                 # Le surveillant ne meurt pas : il est le dernier filet.
-                print(f"[{link.name}] surveillant: {err!r}")
+                log(f"[{link.name}] surveillant: {err!r}")
 
 
 def main() -> None:
@@ -843,10 +873,10 @@ def main() -> None:
             f"'{DEFAULT_TOKEN}'. Mets un jeton propre dans doorbells.json "
             "(champ \"token\") ET dans l'en-tete X-Token cote Home Assistant."
         )
-    print(f"[agent] doorbells: {', '.join(LINKS)}")
-    print(f"[agent] HTTP sur 0.0.0.0:{HTTP_PORT} - endpoints /apply /send /read (param id)")
+    log(f"[agent] doorbells: {', '.join(LINKS)}")
+    log(f"[agent] HTTP sur 0.0.0.0:{HTTP_PORT} - endpoints /apply /send /read (param id)")
     threading.Thread(target=supervisor, daemon=True, name="supervisor").start()
-    print(f"[agent] surveillant actif (ronde toutes les {SUPERVISOR_TICK:.0f} s)")
+    log(f"[agent] surveillant actif (ronde toutes les {SUPERVISOR_TICK:.0f} s)")
     ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler).serve_forever()
 
 

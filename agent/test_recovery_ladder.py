@@ -48,7 +48,8 @@ CLOCK = {"now": 1000.0}
 agent.time = types.SimpleNamespace(time=lambda: CLOCK["now"], sleep=lambda s: None)
 
 LOG: list[str] = []
-agent.print = lambda *args, **kw: LOG.append(" ".join(str(a) for a in args))
+REAL_LOG = agent.log                       # avant de le remplacer par le leurre
+agent.log = lambda msg: LOG.append(str(msg))
 
 USB_RESETS: list[str] = []
 HUB_RESETS: list[str] = []
@@ -243,6 +244,39 @@ check("port ferme -> nomme aussi",
           "sous-sol": {"open": False, "silence_s": None}}))
 check("tout va bien -> personne",
       [], agent.mute_doorbells({"rdc": {"open": True, "silence_s": 0.2}}))
+
+# --- 12. Journaliser ne doit JAMAIS lever -----------------------------------
+# Le 10/12/2026 le fil surveillant est mort sur un `print` : son `except`
+# ecrivait une exception contenant U+FFFD, que la console cp1252 ne sait pas
+# encoder. Le dernier filet s'est dechire en ecrivant qu'il rattrapait.
+class Cp1252Stdout:
+    """Un flux qui refuse ce que la console Windows refuse."""
+
+    def __init__(self) -> None:
+        self.written: list[str] = []
+
+    def write(self, text: str) -> int:
+        text.encode("cp1252")              # leve sur U+FFFD, comme Windows
+        self.written.append(text)
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+
+real_stdout = sys.stdout
+sys.stdout = hostile = Cp1252Stdout()
+try:
+    REAL_LOG("sous-sol: \ufffd caractere imprenable")
+    REAL_LOG("une ligne ordinaire")
+    raised = False
+except Exception:  # noqa: BLE001
+    raised = True
+finally:
+    sys.stdout = real_stdout
+check("un caractere inencodable ne fait pas lever log()", False, raised)
+check("la ligne ordinaire passe quand meme",
+      True, any("ordinaire" in w for w in hostile.written))
 
 print()
 if failures:
