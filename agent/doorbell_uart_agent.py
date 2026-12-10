@@ -250,6 +250,27 @@ _PS_FIND_PORT = (
 )
 
 
+def decode_console(raw: bytes) -> str:
+    """Decode la sortie d'une commande Windows SANS fabriquer de U+FFFD.
+
+    PowerShell ecrit dans l'encodage OEM de la console — cp850 sur un Windows
+    francais, pas UTF-8. Le 09/12/2026 `text=True` le decodait en cp1252 et
+    tuait le fil lecteur de subprocess ; `errors="replace"` a corrige ce
+    plantage-la mais en a cree un autre, le 10/12 : il remplace l'octet
+    indecodable par U+FFFD, que la console cp1252 ne sait pas REENCODER a
+    l'ecriture. Le caractere cense sauver l'affichage le faisait planter.
+
+    On essaie donc les encodages plausibles dans l'ordre, et `latin-1` en
+    dernier parce qu'il accepte tout octet : accents lisibles, aucun U+FFFD.
+    """
+    for encoding in ("utf-8", "cp850", "cp1252"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1")
+
+
 def _powershell(script: str, port: str, what: str) -> bool:
     """Execute `script`, dit pourquoi en cas d'echec, et rend le verdict.
 
@@ -275,7 +296,7 @@ def _powershell(script: str, port: str, what: str) -> bool:
         return False
     if done.returncode != 0:
         raw = done.stderr or done.stdout or b""
-        detail = raw.decode("utf-8", errors="replace").strip().replace("\n", " ")[:200]
+        detail = decode_console(raw).strip().replace("\n", " ")[:200]
         log(f"[{port}] {what} refusee (code {done.returncode}) : {detail}")
         return False
     log(f"[{port}] {what} effectuee")

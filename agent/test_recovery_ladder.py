@@ -278,6 +278,19 @@ check("un caractere inencodable ne fait pas lever log()", False, raised)
 check("la ligne ordinaire passe quand meme",
       True, any("ordinaire" in w for w in hostile.written))
 
+# --- 13. Decoder la sortie console sans fabriquer de U+FFFD -----------------
+# C'est U+FFFD qui a tue le surveillant : `errors="replace"` le FABRIQUAIT a
+# la lecture, et la console cp1252 ne sait pas le reecrire.
+cp850 = "Le peripherique n'est pas connecte".encode("cp850")
+accented = "Acces refuse".encode("cp850")
+for label, raw in (("cp850 ordinaire", cp850), ("accents", accented),
+                   ("octets arbitraires", bytes(range(256)))):
+    decoded = agent.decode_console(raw)
+    check(f"decode_console, {label} -> aucun U+FFFD",
+          False, "\ufffd" in decoded)
+check("decode_console rend bien du texte",
+      True, "connecte" in agent.decode_console(cp850))
+
 print()
 if failures:
     print("ECHECS :")
