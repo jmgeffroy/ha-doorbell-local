@@ -84,6 +84,9 @@ def make_link(spoke_at: float = 1000.0):
     link._usb_resets = 0
     link._reopens = 0
     link._reopen = lambda: setattr(link, "_reopens", link._reopens + 1)
+    link._cycle_device = lambda hub: (
+        (agent.usb_hub_reset if hub else agent.usb_reset)(link.port),
+        setattr(link, "_reopens", link._reopens + 1))
     return link
 
 
@@ -290,6 +293,39 @@ for label, raw in (("cp850 ordinaire", cp850), ("accents", accented),
           False, "\ufffd" in decoded)
 check("decode_console rend bien du texte",
       True, "connecte" in agent.decode_console(cp850))
+
+# --- 14. Le port est LACHE avant qu'on demonte le peripherique --------------
+# Le 10/12/2026 `Disable-PnpDevice` a rendu « Echec generique » trois fois de
+# suite pendant que l'agent tenait COM4 ouvert. On ne demande pas a Windows de
+# demonter ce qu'on tient.
+order: list[str] = []
+
+
+class FakeSerial:
+    def close(self) -> None:
+        order.append("close")
+
+
+cyc = make_link(spoke_at=1000.0)
+cyc._ser = FakeSerial()
+cyc._open = lambda tries=0: "port-rouvert"
+saved = agent.usb_reset
+agent.usb_reset = lambda port: (order.append("reset"), True)[1]
+agent.Link._cycle_device(cyc, hub=False)          # la VRAIE methode
+agent.usb_reset = saved
+check("le port est lache AVANT la reinitialisation", ["close", "reset"], order)
+check("et rouvert apres", "port-rouvert", cyc._ser)
+
+# Meme en cas d'echec, on ne laisse pas la doorbell port ferme.
+cyc2 = make_link(spoke_at=1000.0)
+cyc2._ser = FakeSerial()
+cyc2._open = lambda tries=0: "port-rouvert"
+saved = agent.usb_reset
+agent.usb_reset = lambda port: False              # le barreau echoue
+agent.Link._cycle_device(cyc2, hub=False)
+agent.usb_reset = saved
+check("barreau en echec -> le port est rouvert quand meme",
+      "port-rouvert", cyc2._ser)
 
 print()
 if failures:

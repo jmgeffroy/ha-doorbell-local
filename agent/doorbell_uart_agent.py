@@ -548,8 +548,32 @@ class Link:
         target = "hub" if last else "peripherique"
         log(f"[{self.name}] muet depuis {mute:.0f} s - reinitialisation "
               f"{target} ({self._usb_resets}/{MAX_USB_RESETS})")
-        if (usb_hub_reset if last else usb_reset)(self.port):
-            self._reopen()
+        self._cycle_device(hub=last)
+
+    def _cycle_device(self, hub: bool) -> None:
+        """Lache le port, demonte le peripherique, rouvre — sous UN seul verrou.
+
+        **On ne demande pas a Windows de demonter ce qu'on tient ouvert.** Le
+        10/12/2026 `Disable-PnpDevice` a rendu « Échec générique » trois fois
+        de suite — sur le peripherique puis sur le hub — pendant que l'agent
+        gardait COM4 ouvert. Le descripteur est donc lache AVANT.
+
+        Le verrou est tenu d'un bout a l'autre pour que la boucle de lecture
+        ne reprenne pas le port pendant que Windows le demonte : son chemin de
+        reouverture passe par le meme verrou et attend son tour.
+
+        Et on rouvre dans TOUS les cas, reussite ou echec : un barreau qui
+        echoue ne doit pas laisser la doorbell avec un port ferme.
+        """
+        with self._lock:
+            try:
+                if self._ser:
+                    self._ser.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._ser = None
+            (usb_hub_reset if hub else usb_reset)(self.port)
+            self._ser = self._open(tries=5)
 
     def _reopen(self) -> None:
         with self._lock:
