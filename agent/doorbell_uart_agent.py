@@ -69,12 +69,19 @@ def log(msg: str) -> None:
     contenait U+FFFD, que la console cp1252 ne sait pas encoder : l'ecriture
     de l'erreur a tue le fil charge de reparer. **Journaliser ne doit jamais
     pouvoir casser ce qui journalise.**
+
+    Chaque ligne est horodatee. Le 10/12/2026 l'echelle de reprise a repare
+    une panne toute seule — et le journal ne permettait pas de dire QUAND,
+    donc pas de savoir si la porte etait muette quand on a presente le badge.
+    Un journal de panne sans heure ne sert qu'a moitie.
     """
+    stamp = time.strftime("%d/%m %H:%M:%S")
     try:
-        print(msg, flush=True)
+        print(f"{stamp} {msg}", flush=True)
     except Exception:  # noqa: BLE001
         try:
-            print(msg.encode("ascii", "replace").decode("ascii"), flush=True)
+            print(f"{stamp} " + msg.encode("ascii", "replace").decode("ascii"),
+                  flush=True)
         except Exception:  # noqa: BLE001
             pass        # tant pis pour la ligne, jamais pour le fil
 
