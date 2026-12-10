@@ -150,32 +150,20 @@ CLOCK["now"] = 1181
 link._recover_if_mute()
 check("sursis expire et toujours muet -> l'echelle reprend", 1, len(USB_RESETS))
 
-# --- 6. Un port qu'on n'arrive meme plus a OUVRIR doit escalader aussi -------
-# On exerce ici le vrai site d'appel, dans `_reader` : sans cet appel, le cas
-# « open() echoue » tournait en rond sans jamais atteindre le reset USB.
-class Escalated(Exception):
-    pass
-
-
-probe = agent.Link.__new__(agent.Link)
-probe.name, probe.port = "sous-sol", "COM4"
-probe._lock = threading.Lock()
-probe._ser = None
-probe._open = lambda tries=0: None          # le port refuse de s'ouvrir
-probe._recovered = 0
-
-
-def _escalate() -> None:
-    probe._recovered += 1
-    raise Escalated                          # seule facon de sortir de la boucle
-
-
-probe._recover_if_mute = _escalate
-try:
-    probe._reader()
-except Escalated:
-    pass
-check("port impossible a ouvrir -> l'echelle est sollicitee", 1, probe._recovered)
+# --- 6. Boucle de lecture COINCEE : le surveillant agit quand meme ----------
+# Ce cas exerçait avant l'escalade DEPUIS `_reader`. Elle n'y est plus, et
+# c'est tout l'objet du correctif du 10/12/2026 : la boucle de lecture peut se
+# bloquer indefiniment sur un port injoignable, le surveillant, lui, tourne.
+USB_RESETS.clear()
+CLOCK["now"] = 1185.0
+stuck = make_link(spoke_at=1000.0)           # muet depuis 185 s
+stuck._ser = None                            # le port ne s'ouvre pas
+stuck._open = lambda tries=0: None
+stuck._thread = types.SimpleNamespace(is_alive=lambda: True)   # fil COINCE, pas mort
+stuck.start_reader = lambda: check("un fil coince ne doit PAS etre relance",
+                                   "jamais", "appel")
+stuck.supervise()
+check("fil coince sur un port mort -> l'echelle escalade", 1, len(USB_RESETS))
 
 # --- 7. Un port JAMAIS ouvert escalade aussi, mais pas instantanement --------
 # Le trou de la premiere version : `_open()` non borne bouclait en interne au
@@ -217,6 +205,44 @@ check("sortie PowerShell non-UTF8 -> pas d'exception", False, crashed)
 check("sortie PowerShell non-UTF8 -> echec annonce", False, refused)
 check("la raison est journalisee",
       True, any("refusee" in m for m in LOG))
+
+# --- 9. LE SURVEILLANT : il relance un fil de lecture mort -------------------
+# Le defaut du 10/12/2026 : fil de lecture bloque, echelle logee DEDANS, donc
+# jamais executee. Neuf heures de silence avec `usb_resets: 0`.
+LOG.clear()
+CLOCK["now"] = 3000.0
+link = make_link(spoke_at=3000.0)        # console vivante : rien a reparer
+link._thread = None                      # ... mais le fil n'est plus la
+restarts: list[int] = []
+link.start_reader = lambda: restarts.append(1)
+link.supervise()
+check("fil de lecture mort -> relance", 1, len(restarts))
+check("fil mort mais console vivante -> l'echelle ne bouge pas", 0, link._reopens)
+check("la relance est journalisee",
+      True, any("fil de lecture mort" in m for m in LOG))
+
+# --- 10. Fil vivant mais console muette : l'echelle part quand meme ----------
+CLOCK["now"] = 3150.0
+link = make_link(spoke_at=3000.0)        # muet depuis 150 s
+link._thread = types.SimpleNamespace(is_alive=lambda: True)
+restarts = []
+link.start_reader = lambda: restarts.append(1)
+link.supervise()
+check("fil vivant -> aucune relance", 0, len(restarts))
+check("fil vivant mais console muette -> l'echelle agit", 1, link._reopens)
+
+# --- 11. `down` nomme les portes MUETTES, pas seulement les ports fermes -----
+# Le message du 09/12 disait « agent injoignable » pour une doorbell ouverte
+# et silencieuse depuis douze minutes.
+check("porte ouverte mais muette -> nommee",
+      ["sous-sol"], agent.mute_doorbells({
+          "sous-sol": {"open": True, "silence_s": 729.9},
+          "rdc": {"open": True, "silence_s": 0.2}}))
+check("port ferme -> nomme aussi",
+      ["sous-sol"], agent.mute_doorbells({
+          "sous-sol": {"open": False, "silence_s": None}}))
+check("tout va bien -> personne",
+      [], agent.mute_doorbells({"rdc": {"open": True, "silence_s": 0.2}}))
 
 print()
 if failures:

@@ -133,6 +133,8 @@ MAX_USB_RESETS = 3
 # reboot -> silence -> reset USB -> silence prolonge -> reset USB... en boucle,
 # et le journal se remplirait de reprises a chaque Appliquer, ce qui ruinerait
 # le seul signal pour lequel cette echelle existe.
+SUPERVISOR_TICK = 15.0      # frequence de la ronde du surveillant
+
 REBOOT_GRACE = 180.0
 
 
@@ -344,7 +346,30 @@ class Link:
         self._quiet_until = 0.0
         self._last_attempt = 0.0
         self._usb_resets = 0
-        threading.Thread(target=self._reader, daemon=True).start()
+        # Garde une poignee sur le fil de lecture : le surveillant doit pouvoir
+        # constater sa mort et le relancer.
+        self._thread: threading.Thread | None = None
+        self.start_reader()
+
+    # -- fil de lecture ------------------------------------------------------
+    def start_reader(self) -> None:
+        """(Re)lance la boucle de lecture. Sans effet si elle tourne deja."""
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(
+            target=self._reader, daemon=True, name=f"reader-{self.name}")
+        self._thread.start()
+
+    def supervise(self) -> None:
+        """Une ronde pour cette doorbell : fil vivant d'abord, echelle ensuite.
+
+        Appelee UNIQUEMENT par le surveillant, depuis un fil qui ne lit aucun
+        port. C'est tout l'interet : voir la reprise ci-dessous.
+        """
+        if self._thread is None or not self._thread.is_alive():
+            print(f"[{self.name}] fil de lecture mort - relance")
+            self.start_reader()
+        self._recover_if_mute()
 
     def _open(self, tries: int = 0) -> serial.Serial | None:
         """Ouvre le port serie.
@@ -369,6 +394,19 @@ class Link:
                 time.sleep(3)
 
     def _reader(self) -> None:
+        """Enveloppe : une exception ici tuait le fil SANS un mot.
+
+        Le 10/12/2026 le sous-sol est reste muet NEUF HEURES avec
+        `usb_resets: 0`. Le journal n'avait pas une ligne : ni erreur, ni
+        reprise. Un fil qui meurt sans bruit est pire qu'un fil qui plante.
+        """
+        try:
+            self._read_loop()
+        except Exception as err:  # noqa: BLE001
+            print(f"[{self.name}] FIL DE LECTURE MORT ({err!r}) "
+                  "- le surveillant le relancera")
+
+    def _read_loop(self) -> None:
         # BORNEE, meme au demarrage : avec `_open()` non borne, un port
         # injoignable des le lancement faisait boucler l'ouverture a l'infini
         # DANS `_open`, la boucle ci-dessous n'etait jamais atteinte, et
@@ -383,12 +421,8 @@ class Link:
                 time.sleep(3)
                 with self._lock:
                     self._ser = self._open(tries=1)
-                if self._ser is None:
-                    # Un port qu'on n'arrive meme plus a OUVRIR releve de la
-                    # MEME echelle : c'est alors le peripherique USB qu'il faut
-                    # reinitialiser, pas le descripteur. Sans cet appel, ce cas
-                    # tournait en rond indefiniment sans jamais escalader.
-                    self._recover_if_mute()
+                # On n'appelle PAS l'echelle ici : c'est le surveillant qui
+                # s'en charge, depuis un fil que ce port ne peut pas bloquer.
                 continue
             try:
                 data = self._ser.read(256)
@@ -401,14 +435,12 @@ class Link:
                         self._last_line_at = time.time()
                         self._usb_resets = 0   # la console reparle : on repart a zero
                         self._watch(line)
-                else:
-                    # `read` rend du vide au bout de son timeout d'une seconde.
-                    # C'est ICI que se voit le gel : aucune exception, aucune
-                    # donnee. Le seul endroit d'ou l'echelle peut partir.
-                    self._recover_if_mute()
+                # Pas de `else` qui declenche l'echelle : `read` rendant du
+                # vide est le cas NORMAL d'un timeout. C'est le surveillant qui
+                # juge du silence, et lui seul.
             except Exception as err:  # noqa: BLE001
-                # Debranchement franc : `read` leve, et cette branche suffisait
-                # jusqu'ici. Elle ne couvre PAS le gel, d'ou _recover_if_mute.
+                # Debranchement franc : `read` leve. Ni le gel ni la mort de
+                # ce fil ne passent par ici — c'est le surveillant qui les voit.
                 print(f"[{self.name}] lecture: {err} - reouverture")
                 time.sleep(1)
                 with self._lock:
@@ -602,6 +634,9 @@ class Link:
             # toute seule laisse quand meme une trace visible.
             "quiet_grace_s": max(0.0, round(self._quiet_until - now, 1)),
             "usb_resets": self._usb_resets,
+            # Un port ouvert avec un fil mort se lit `open: true` et se tait
+            # pour toujours : le defaut du 10/12/2026, invisible jusque-la.
+            "reader_alive": self._thread is not None and self._thread.is_alive(),
         }
 
     def tail(self, n: int = 60) -> list[str]:
@@ -656,8 +691,7 @@ class Handler(BaseHTTPRequestHandler):
                 else h["silence_s"]
                 for h in per.values()
             ]
-            down = [n for n, h in per.items()
-                    if not h["open"] or h["silence_s"] is None]
+            down = mute_doorbells(per)
             self._json(200, {
                 "relay_ok": relay_alive(),
                 "doorbells": per,
@@ -748,6 +782,51 @@ class Handler(BaseHTTPRequestHandler):
 DEFAULT_TOKEN = "change-me"
 
 
+def mute_doorbells(per: dict) -> list[str]:
+    """Les portes MUETTES : celles qu'une alerte doit nommer.
+
+    Un port FERME compte, bien sur. Mais un port OUVERT dont la console se
+    tait compte AUSSI, et c'est ce qui manquait. Le 09/12/2026 la notification
+    envoyee sur le telephone annoncait « agent injoignable » alors que l'agent
+    repondait parfaitement : la doorbell en panne etait `open: True`,
+    silencieuse depuis douze minutes, et n'entrait donc dans aucune liste. Le
+    message ne nommait pas la porte, et on va chercher le defaut sur la
+    mauvaise.
+    """
+    return [n for n, h in per.items()
+            if not h["open"] or h["silence_s"] is None
+            or h["silence_s"] > SILENCE_REOPEN]
+
+
+def supervisor() -> None:
+    """Ronde independante : le SEUL endroit d'ou part desormais la reprise.
+
+    POURQUOI UN FIL A PART. Le 10/12/2026 une doorbell est restee muette NEUF
+    HEURES : `open: true`, `silence_s: 32008`, `usb_resets: 0`, et pas une
+    ligne au journal. L'echelle ne s'etait pas trompee — elle n'avait jamais
+    tourne. Elle vivait dans la boucle de lecture, cette boucle s'est bloquee
+    dans un `read()` que le pilote Windows n'a jamais rendu, et la reprise est
+    partie avec elle.
+
+    **Un mecanisme de reprise loge dans le fil qui peut se bloquer ne peut pas
+    reparer un blocage.** Ce fil-ci n'ouvre aucun port et ne lit rien : il
+    regarde l'heure du dernier octet de chaque doorbell, et il agit. Rien de
+    ce qu'il surveille ne peut l'emporter.
+
+    Il rattrape les deux formes du defaut : le fil MORT, qu'il relance, et le
+    fil BLOQUE, dont il fait fermer le port — ce qui fait lever le `read()`
+    suspendu et libere le fil.
+    """
+    while True:
+        time.sleep(SUPERVISOR_TICK)
+        for link in list(LINKS.values()):
+            try:
+                link.supervise()
+            except Exception as err:  # noqa: BLE001
+                # Le surveillant ne meurt pas : il est le dernier filet.
+                print(f"[{link.name}] surveillant: {err!r}")
+
+
 def main() -> None:
     if not LINKS:
         raise SystemExit("Aucune doorbell configurée (dict DOORBELLS vide).")
@@ -766,6 +845,8 @@ def main() -> None:
         )
     print(f"[agent] doorbells: {', '.join(LINKS)}")
     print(f"[agent] HTTP sur 0.0.0.0:{HTTP_PORT} - endpoints /apply /send /read (param id)")
+    threading.Thread(target=supervisor, daemon=True, name="supervisor").start()
+    print(f"[agent] surveillant actif (ronde toutes les {SUPERVISOR_TICK:.0f} s)")
     ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler).serve_forever()
 
 

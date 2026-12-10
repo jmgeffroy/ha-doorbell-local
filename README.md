@@ -419,6 +419,16 @@ silent:
 
 | Silence | Action |
 |---|---|
+A **supervisor thread** runs this ladder — one that opens no port and reads
+nothing. That is the whole point. On 2026-12-10 a doorbell stayed mute for
+**nine hours**: `open: true`, `silence_s: 32008`, `usb_resets: 0`, and not one
+line in the log. The ladder had not failed — it had never run. It lived inside
+the read loop, that loop blocked in a `read()` the Windows driver never
+returned, and recovery went down with it. **A recovery mechanism that lives in
+the thread that can hang cannot repair a hang.** The supervisor also notices a
+reader thread that has *died* and restarts it; health reports `reader_alive`
+so the case is visible rather than silent.
+
 | 120 s | close and reopen the port |
 | 180 s, 240 s | cut and restore power to the device (`Disable-PnpDevice` / `Enable-PnpDevice`) — the replug itself |
 | 300 s | reset the **hub** the port hangs off, and with it every other port on it |
