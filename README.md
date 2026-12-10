@@ -471,11 +471,28 @@ in `send_line` rather than in `/apply`, so a hand-sent `reboot` is covered too.
 **The USB reset needs administrator rights**, so the scheduled task must run
 with highest privileges. Denied, it says so rather than pretending to heal.
 
-**And it does not cover every failure.** These rungs revive an adapter that is
-*frozen but enumerated*. One that has left the bus — Windows error 31, *device
-descriptor request failed* — cannot be restarted by anything, because there is
-nothing to restart; that one was a dying hub port, and only new hardware or a
+**It works — and error 31 is recoverable after all.** On 10/12/2026 the sous-sol
+adapter went into error 31 (`ERROR_GEN_FAILURE`, *a device attached to the system
+is not functioning*); `/read` returned nothing, every reopen was refused. After
+201 s of silence the ladder disabled and re-enabled the device, COM4 came back,
+and the console resumed — with nobody touching the hardware. Two earlier failures
+had each needed a physical replug, so this is the rung that justifies the whole
+mechanism.
+
+Note what that corrects: error 31 is a *driver-level* freeze, and `Disable-PnpDevice`
+clears it. Do not confuse it with the adapter that has **left the bus**, which
+enumerates as `USB\VID_0000&PID_0002` with *device descriptor request failed* and
+reports no identity at all. That one cannot be restarted by anything, because there
+is nothing to restart: it was a dying hub port, and only different hardware or a
 different port fixes it.
+
+**One rung still has no proof.** When `Disable-PnpDevice` itself fails with
+*Échec générique* — seen on 10/12/2026 at 05:00, on both the device and its parent
+hub — no Windows command can cut power to the port. `uhubctl` cannot work here at
+all (libusb binds `winusb.sys`, which forbids opening a hub as a device), leaving
+only VirtualHere's `vhfilter`, a filter driver that needs a reboot. Whether
+releasing the handle before the dismount removes that failure is not yet known:
+the fix for it landed after the last occurrence.
 
 The ladder's timing logic is covered by
 [`agent/test_recovery_ladder.py`](agent/test_recovery_ladder.py), which drives a
